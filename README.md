@@ -19,6 +19,9 @@ async with aiohttp.ClientSession() as session:
         print(place.address, point.amount_due, [m.last_index for m in point.meters])
 ```
 
+`async_get_point` runs its requests at the same time, over one sign-in; pass one shared
+session and one client per account.
+
 `device_id` identifies your client to ENGIE the way the app's device id does; keep it
 stable per installation. Payments are per client rather than per place:
 `await client.async_get_payments(place.pa)`.

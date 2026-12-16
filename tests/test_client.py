@@ -16,7 +16,9 @@ from aioengieromania import (
     EngieAuthError,
     EngieClient,
     EngieConnectionError,
+    EngieError,
     EngieRejectedError,
+    Place,
     PointData,
 )
 from aioengieromania.client import index_form, rejection_reason
@@ -241,8 +243,6 @@ async def test_timeouts_and_maintenance_pages_are_connection_errors(fake, client
 
 
 async def test_a_server_error_is_an_engie_error_without_the_path(fake, client):
-    from aioengieromania import EngieError
-
     logged_in(fake).on("GET", "/v1/placesofconsumption", status=500, json={})
     with pytest.raises(EngieError) as err:
         await client.async_get_places()
@@ -277,6 +277,53 @@ async def test_login_failures(fake, client):
     fake.on("POST", "/v1/login", delay=2, json=LOGIN_OK)
     with pytest.raises(EngieConnectionError):
         await client.async_login()
+
+
+@pytest.mark.parametrize("status", [404, 429])
+async def test_an_odd_login_answer_is_not_a_wrong_password(fake, client, status):
+    fake.on("POST", "/v1/login", status=status, json={"error": True})
+    with pytest.raises(EngieConnectionError, match=f"HTTP {status}"):
+        await client.async_login()
+
+
+def a_full_place(fake, **consumption):
+    logged_in(fake)
+    a_place(fake)
+    fake.on("GET", f"/v1/index/consumption/{P.POC_A}", **(consumption or {"json": P.CONSUMPTION}))
+    fake.on("GET", f"/v1/invoices/history/{P.POC_A}", json=P.invoices(P.POC_A, P.ACCOUNT_A))
+    fake.on("POST", "/v1/invoices/ballance-details", json=P.BALANCE)
+    return Place(poc=P.POC_A, pa=P.PA, contract_accounts=[str(P.ACCOUNT_A)])
+
+
+async def test_a_place_is_fetched_at_once_over_a_single_login(fake, client):
+    place = a_full_place(fake)
+    for answers in list(fake.answers.values()):
+        answers[0]["delay"] = 0.1
+    start = asyncio.get_running_loop().time()
+    point = await client.async_get_point(place)
+    assert point.meters and point.invoices and point.balance is not None and point.consumption["gaz"]
+    # Login, then divisions and index in turn while the rest runs beside them.
+    assert asyncio.get_running_loop().time() - start < 0.45
+    assert len(fake.calls("POST", "/v1/login")) == 1
+
+
+async def test_an_expired_token_is_renewed_once_for_all_requests(fake, client):
+    place = a_full_place(fake)
+    await client.async_login()
+    for (_, path), answers in fake.answers.items():
+        if path != "/v1/login":
+            answers.insert(0, {"status": 401, "json": {}})
+    point = await client.async_get_point(place)
+    assert point.invoices
+    # The four requests that start together share one renewal; the index, which
+    # follows the divisions, is refused later and may need its own.
+    assert len(fake.calls("POST", "/v1/login")) <= 3
+
+
+async def test_one_failed_request_fails_the_place_as_itself(fake, client):
+    place = a_full_place(fake, status=500, json={})
+    with pytest.raises(EngieError, match="HTTP 500"):
+        await client.async_get_point(place)
 
 
 async def test_a_missing_resource_is_empty(fake, client):

@@ -9,6 +9,9 @@ given, the client creates one and closes it in :meth:`EngieClient.close`.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from typing import Any
 
@@ -48,6 +51,20 @@ def _unreachable(err: aiohttp.ClientError) -> EngieConnectionError:
     """A fixed message: aiohttp's own text can quote the URL, which carries
     place and client numbers."""
     return EngieConnectionError(f"MyENGIE could not be reached ({type(err).__name__})")
+
+
+@asynccontextmanager
+async def _together() -> AsyncIterator[asyncio.TaskGroup]:
+    """Run independent requests at the same time; the first failure cancels the rest.
+
+    The failure is raised as itself rather than wrapped in an ExceptionGroup.
+    """
+    try:
+        async with asyncio.TaskGroup() as group:
+            yield group
+    except ExceptionGroup as failed:
+        auth = [err for err in failed.exceptions if isinstance(err, EngieAuthError)]
+        raise (auth or failed.exceptions)[0]  # noqa: B904 - the group adds nothing
 
 
 def _window(days: int) -> dict[str, str]:
@@ -114,6 +131,8 @@ class EngieClient:
         self._session = session
         self._owns_session = session is None
         self._token: str | None = None
+        self._login_lock = asyncio.Lock()
+        self._logins = 0
 
     def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None:
@@ -144,11 +163,22 @@ class EngieClient:
 
         data = body.get("data") if isinstance(body, dict) else None
         token = data.get("token") if isinstance(data, dict) else None
-        if status in (400, 401, 403, 422) or (isinstance(body, dict) and body.get("error")):
+        refused = status in (400, 401, 403, 422)
+        if status >= 400 and not refused:
+            # Throttled or moved: that says nothing about the password.
+            raise EngieConnectionError(f"MyENGIE login failed: HTTP {status}")
+        if refused or (isinstance(body, dict) and body.get("error")):
             raise EngieAuthError("Invalid e-mail or password")
         if not token:
             raise EngieAuthError("MyENGIE login returned no token")
         self._token = str(token)
+        self._logins += 1
+
+    async def _renew_token(self, login: int) -> None:
+        """Log in again, once for all the requests that ran on login number ``login``."""
+        async with self._login_lock:
+            if self._logins == login:
+                await self.async_login()
 
     @staticmethod
     async def _decode(resp: aiohttp.ClientResponse) -> Any:
@@ -176,8 +206,9 @@ class EngieClient:
         reason rather than a bare status.
         """
         if self._token is None:
-            await self.async_login()
+            await self._renew_token(self._logins)
         for attempt in (1, 2):
+            login = self._logins
             try:
                 async with self._get_session().request(
                     method,
@@ -189,8 +220,7 @@ class EngieClient:
                     timeout=self._timeout,
                 ) as resp:
                     if resp.status in (401, 403) and attempt == 1:
-                        self._token = None
-                        await self.async_login()
+                        await self._renew_token(login)
                         continue
                     if resp.status in (401, 403):
                         raise EngieAuthError("Session rejected by MyENGIE")
@@ -224,21 +254,25 @@ class EngieClient:
         meters = parse_divisions(
             await self._request("GET", DIVISIONS_PATH.format(poc=poc), {"pa": pa})
         )
-        for meter in meters:
-            apply_index(
-                [meter],
-                await self._request(
-                    "GET",
-                    INDEX_PATH.format(poc=poc),
-                    {
-                        "division": meter.division,
-                        "pa": pa,
-                        "installation_number": meter.installation_number,
-                        "serie_contor": meter.serial,
-                    },
-                ),
-            )
+        async with _together() as group:
+            for meter in meters:
+                group.create_task(self._fill_index(poc, pa, meter))
         return meters
+
+    async def _fill_index(self, poc: str, pa: str, meter: Meter) -> None:
+        apply_index(
+            [meter],
+            await self._request(
+                "GET",
+                INDEX_PATH.format(poc=poc),
+                {
+                    "division": meter.division,
+                    "pa": pa,
+                    "installation_number": meter.installation_number,
+                    "serie_contor": meter.serial,
+                },
+            ),
+        )
 
     async def async_get_consumption_payload(self, poc: str, pa: str) -> Any:
         """Billed monthly consumption, raw; see :func:`parse_consumption`."""
@@ -274,20 +308,37 @@ class EngieClient:
         )
 
     async def async_get_point(self, place: Place) -> PointData:
-        """Everything for one place of consumption except payments (shared per client)."""
-        point = PointData(poc=place.poc, pa=place.pa, address=place.address)
-        point.meters = await self.async_get_meters(place.poc, place.pa)
-        consumption = await self.async_get_consumption_payload(place.poc, place.pa)
-        point.consumption = {
-            m.division: parse_consumption(consumption, m.division) for m in point.meters
-        }
-        point.invoices = await self.async_get_invoices(place.poc, place.pa)
-        accounts = place.contract_accounts or sorted(
-            {m.contract_account for m in point.meters if m.contract_account}
+        """Everything for one place of consumption except payments (shared per client).
+
+        The independent requests run at the same time.
+        """
+        async with _together() as group:
+            meters = group.create_task(self.async_get_meters(place.poc, place.pa))
+            consumption = group.create_task(self.async_get_consumption_payload(place.poc, place.pa))
+            invoices = group.create_task(self.async_get_invoices(place.poc, place.pa))
+            balance = group.create_task(self._balance(place, meters))
+        total, by_division = balance.result()
+        return PointData(
+            poc=place.poc,
+            pa=place.pa,
+            address=place.address,
+            balance=total,
+            balance_by_division=by_division,
+            meters=meters.result(),
+            invoices=invoices.result(),
+            consumption={
+                m.division: parse_consumption(consumption.result(), m.division) for m in meters.result()
+            },
         )
-        if accounts:
-            point.balance, point.balance_by_division = await self.async_get_balance(accounts)
-        return point
+
+    async def _balance(
+        self, place: Place, meters: asyncio.Task[list[Meter]]
+    ) -> tuple[float | None, dict[str, float]]:
+        """The balance; the accounts come from the meters only when the place lists none."""
+        accounts = place.contract_accounts or sorted(
+            {m.contract_account for m in await meters if m.contract_account}
+        )
+        return await self.async_get_balance(accounts) if accounts else (None, {})
 
     async def async_submit_index(self, point: PointData, meter: Meter, index: int) -> None:
         """Report a self-read meter index.
