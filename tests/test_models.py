@@ -40,3 +40,18 @@ def test_latest_payment_and_meter_lookup():
     assert point.latest_payment.amount == 20.0
     assert point.meter("gaz") is not None and point.meter("elec") is None
     assert PointData(poc="p", pa="a").latest_payment is None
+
+
+def test_the_next_due_date_is_the_earliest_unpaid_one():
+    def invoice(due, unpaid):
+        return Invoice("1", None, due, 10.0, unpaid)
+
+    point = PointData(poc="1", pa="1")
+    assert point.next_due_date is None
+    point.invoices = [
+        invoice(date(2026, 9, 1), False),
+        invoice(date(2026, 11, 1), True),
+        invoice(date(2026, 10, 1), True),
+        invoice(None, True),
+    ]
+    assert point.next_due_date == date(2026, 10, 1)
