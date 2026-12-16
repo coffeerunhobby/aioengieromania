@@ -17,3 +17,7 @@ class EngieConnectionError(EngieError):
 
 class EngieRejectedError(EngieError):
     """ENGIE refused a submission; the message is ENGIE's own reason."""
+
+
+class EngieAlreadyReadError(EngieRejectedError):
+    """ENGIE already has a reading for this period, so it takes no other."""

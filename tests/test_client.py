@@ -13,6 +13,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from aioengieromania import (
+    EngieAlreadyReadError,
     EngieAuthError,
     EngieClient,
     EngieConnectionError,
@@ -230,6 +231,21 @@ async def test_a_connection_error_never_quotes_the_url(fake, client):
         await client.async_get_meters(P.POC_A, P.PA)
     assert P.POC_A in str(err.value.__cause__)
     assert P.POC_A not in str(err.value) and P.PA not in str(err.value)
+
+
+async def test_a_period_that_was_already_read_is_told_apart_in_full(fake, client):
+    logged_in(fake)
+    a_place(fake)
+    text = (
+        "Autocitire eşuată!  Pentru acest loc de consum avem deja un index citit înregistrat. "
+        "Indexul a fost transmis de reprezentantul distribuitorului sau prin sistemul de autocitire și se "
+        "va regăsi pe următoarea factură. Pentru detalii suplimentare ne poți contacta."
+    )
+    fake.on("POST", "/v1/index", status=400, json={"error": True, "data": [], "errors": {"erori": text}})
+    meter = (await client.async_get_meters(P.POC_A, P.PA))[0]
+    with pytest.raises(EngieAlreadyReadError) as err:
+        await client.async_submit_index(PointData(poc=P.POC_A, pa=P.PA), meter, 1300)
+    assert str(err.value) == text.replace("  ", " ")
 
 
 async def test_timeouts_and_maintenance_pages_are_connection_errors(fake, client):

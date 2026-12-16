@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aioengieromania"
-version = "1.0.0"
+version = "1.0.1"
 description = "Async client for MyENGIE România accounts: places, meters, invoices, payments and self-readings."
 readme = "README.md"
 license = "MIT"

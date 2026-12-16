@@ -34,7 +34,13 @@ from .const import (
     REQUEST_TIMEOUT,
     SUBMIT_INDEX_PATH,
 )
-from .exceptions import EngieAuthError, EngieConnectionError, EngieError, EngieRejectedError
+from .exceptions import (
+    EngieAlreadyReadError,
+    EngieAuthError,
+    EngieConnectionError,
+    EngieError,
+    EngieRejectedError,
+)
 from .models import Invoice, Meter, Payment, Place, PointData
 from .parser import (
     apply_index,
@@ -72,8 +78,12 @@ def _window(days: int) -> dict[str, str]:
     return {"startDate": (today - timedelta(days=days)).isoformat(), "endDate": today.isoformat()}
 
 
+# "Pentru acest loc de consum avem deja un index citit înregistrat."
+ALREADY_READ = "deja un index"
+
+
 def rejection_reason(body: Any) -> str:
-    """ENGIE's validation messages from an ``error: true`` envelope, briefly."""
+    """ENGIE's validation messages from an ``error: true`` envelope."""
     found: list[str] = []
 
     def collect(value: Any) -> None:
@@ -90,7 +100,8 @@ def rejection_reason(body: Any) -> str:
         collect(body.get("errors"))
         if not found:
             collect(body.get("description"))
-    reason = "; ".join(dict.fromkeys(found))[:200]
+    # Whole sentences: ENGIE explains a refusal in about 300 characters.
+    reason = " ".join("; ".join(dict.fromkeys(found)).split())[:1000]
     return reason or "no reason given"
 
 
@@ -227,7 +238,10 @@ class EngieClient:
                     if form is not None and resp.status < 500:
                         body = await self._decode(resp)
                         if resp.status >= 400 or (isinstance(body, dict) and body.get("error")):
-                            raise EngieRejectedError(rejection_reason(body))
+                            reason = rejection_reason(body)
+                            if ALREADY_READ in reason.lower():
+                                raise EngieAlreadyReadError(reason)
+                            raise EngieRejectedError(reason)
                         # Only ENGIE's own envelope saying ``error: false`` confirms it.
                         if not (isinstance(body, dict) and body.get("error") is False):
                             raise EngieConnectionError("MyENGIE did not confirm the submission")
@@ -344,7 +358,8 @@ class EngieClient:
         """Report a self-read meter index.
 
         Returns only when ENGIE confirms it. Raises :class:`EngieRejectedError`
-        when refused, and :class:`EngieConnectionError` when the answer is missing
+        when refused (:class:`EngieAlreadyReadError` when ENGIE already has a
+        reading for the period), and :class:`EngieConnectionError` when the answer is missing
         or unconfirmed: the reading may still have arrived.
         """
         await self._request(
